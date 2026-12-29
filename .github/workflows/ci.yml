@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Bookworm, like the release build.
+    container: rust:1-bookworm
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -yqq libxkbcommon-dev pkg-config fontconfig fonts-dejavu-core
+          rustup component add rustfmt clippy
+      - uses: actions/checkout@v7
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Binary stays under 2 MB
+        run: |
+          cargo build --locked --release
+          size=$(stat -c %s target/release/skreenshot)
+          echo "$size bytes"
+          test "$size" -lt 2000000

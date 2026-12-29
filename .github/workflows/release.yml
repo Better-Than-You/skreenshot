@@ -1,0 +1,99 @@
+# Push a tag such as v0.3.0 to build and publish that release.
+# "Run workflow" on the Actions tab builds the archive without publishing it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Bookworm, so the binary also runs on distributions with an older glibc.
+    container: rust:1-bookworm
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -yqq libxkbcommon-dev pkg-config fontconfig fonts-dejavu-core
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - run: cargo test --locked
+
+      - name: Build
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$RUSTUP_HOME=/rustup --remap-path-prefix=$PWD=."
+          cargo build --locked --release
+
+      - name: Check size and glibc requirement
+        run: |
+          bin=target/release/skreenshot
+          test "$(stat -c %s $bin)" -lt 2000000
+          needs=$(objdump -T $bin | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)
+          echo "needs $needs"
+          # The release notes promise 2.34.
+          test "$(printf '%s\n' "$needs" GLIBC_2.34 | sort -V | tail -n1)" = GLIBC_2.34
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name=skreenshot-$VERSION-x86_64-linux
+          mkdir -p dist/$name/target/release dist/$name/assets/matugen
+          cp target/release/skreenshot dist/$name/target/release/
+          cp assets/matugen/skreenshot.json dist/$name/assets/matugen/
+          cp Makefile LICENSE README.md dist/$name/
+          cd dist
+          tar --owner=root --group=root -czf $name.tar.gz $name
+          sha256sum $name.tar.gz > $name.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+
+      - name: Create the release
+        run: |
+          {
+            echo "Install: download the archive and checksum below and follow [Install](https://github.com/$GH_REPO#install)."
+            echo "The binary is for x86_64 and needs glibc 2.34 or newer."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.sha256 --verify-tag \
+            --title "skreenshot ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes
+
+      - name: Show the PKGBUILD checksum
+        run: |
+          sum=$(curl -sfL "https://github.com/$GH_REPO/archive/refs/tags/$GITHUB_REF_NAME.tar.gz" | sha256sum | cut -d' ' -f1)
+          {
+            echo "Source checksum for packaging/aur (PKGBUILD and .SRCINFO):"
+            echo "\`$sum\`"
+          } >> "$GITHUB_STEP_SUMMARY"
