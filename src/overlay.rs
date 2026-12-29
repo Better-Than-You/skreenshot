@@ -5,6 +5,7 @@
 
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,28 @@ const FRAME_DASH: f32 = 16.0;
 const FRAME_GAP: f32 = 12.0;
 /// How long one wait for Wayland events lasts before `alive` is checked again.
 const FRAME_POLL_MS: i32 = 200;
+
+/// Set by the SIGUSR1 handler. Never reset, so every later overlay in the process closes too.
+static CLOSE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_close_signal(_: libc::c_int) {
+    CLOSE.store(true, Ordering::SeqCst);
+}
+
+/// Makes SIGUSR1 close a running overlay: `run` then returns `Ok(None)`. The handler only stores a
+/// flag, and the flag is checked between waits, so a signal interrupts the wait and does not
+/// need a Wayland call.
+pub fn close_on_signal() {
+    // SAFETY: the handler only performs an atomic store, which is async-signal-safe. The struct is
+    // zeroed and then given a valid handler and an empty mask.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_close_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -213,14 +236,17 @@ fn event_loop<S: Screen>(
     queue: &mut EventQueue<Wl>,
     qh: &QueueHandle<Wl>,
     until: Option<Instant>,
-    _conn: &Connection,
+    conn: &Connection,
 ) -> Result<Option<S::Out>, String> {
     let start = Instant::now();
     let mut sent_outputs: Option<Vec<Output>> = None;
     let mut last_cursor: Option<Cursor> = None;
 
     loop {
-        queue.blocking_dispatch(wl).map_err(|e| format!("Wayland dispatch failed: {e}"))?;
+        if CLOSE.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        queue.dispatch_pending(wl).map_err(|e| format!("Wayland dispatch failed: {e}"))?;
         if wl.take_scale_wait() {
             queue.roundtrip(wl).map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
         }
@@ -245,6 +271,13 @@ fn event_loop<S: Screen>(
             }
         }
 
+        match screen.tick() {
+            Flow::Idle => {}
+            Flow::Redraw => wl.mark_all_dirty(),
+            Flow::Done(out) => return Ok(Some(out)),
+            Flow::Cancel => return Ok(None),
+        }
+
         let cursor = screen.cursor();
         if last_cursor != Some(cursor) || wl.cursor_stale {
             wl.apply_cursor(cursor);
@@ -261,6 +294,12 @@ fn event_loop<S: Screen>(
 
         if until.is_some_and(|t| Instant::now() >= t) {
             return Ok(None);
+        }
+
+        conn.flush().map_err(|e| format!("Wayland flush failed: {e}"))?;
+        // Null when events are already queued; the next turn dispatches them.
+        if let Some(guard) = queue.prepare_read() {
+            wait_and_read(guard)?;
         }
     }
 }

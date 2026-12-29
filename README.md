@@ -33,7 +33,8 @@
 </p>
 
 Press one key, pick what to capture, and the image is saved and on your
-clipboard. The same key stops a recording that is running.
+clipboard. While a recording runs, the menu shows its controls, and a key
+bound to `skreenshot record region toggle` stops it.
 
 ## Features
 
@@ -96,6 +97,10 @@ uses niri's own window picker.
   <img src="docs/assets/recording-options.png" width="49%" alt="Screen Recording tab with the microphone on and the output format list open">
 </p>
 
+While a recording runs, the second tab reads "Recording..." and shows the
+elapsed time, pause and resume, stop, and discard. Discard asks for a second
+press and deletes the video. Screenshots still work from the other tab.
+
 ### Themes
 
 <table>
@@ -139,9 +144,9 @@ Download the archive and its checksum from the
 then, in the folder you saved them to:
 
 ```sh
-sha256sum -c skreenshot-0.1.0-x86_64-linux.tar.gz.sha256
-tar -xzf skreenshot-0.1.0-x86_64-linux.tar.gz
-cd skreenshot-0.1.0-x86_64-linux
+sha256sum -c skreenshot-0.2.0-x86_64-linux.tar.gz.sha256
+tar -xzf skreenshot-0.2.0-x86_64-linux.tar.gz
+cd skreenshot-0.2.0-x86_64-linux
 make install
 ```
 
@@ -223,11 +228,26 @@ In the menu, use the mouse, or <kbd>Tab</kbd> and the arrow keys with
 
 ### Stopping a recording
 
-Recordings run in the background, one at a time. Press the menu key again to
-stop, or run:
+Recordings run in the background, one at a time. Stop one from the menu's
+Recording tab, or bind a key to toggle it. Plain `skreenshot` only opens or
+closes the menu, so it never stops a recording.
 
-```sh
-skreenshot record region stop
+niri:
+
+```kdl
+Mod+Shift+R { spawn "skreenshot" "record" "region" "toggle"; }
+```
+
+Hyprland:
+
+```ini
+bind = SUPER SHIFT, R, exec, skreenshot record region toggle
+```
+
+MangoWM:
+
+```ini
+bind=SUPER+SHIFT,R,spawn,skreenshot record region toggle
 ```
 
 `stop` and `toggle` act on whichever recording is running.
@@ -235,7 +255,7 @@ skreenshot record region stop
 ### Command line
 
 ```sh
-skreenshot                          # open the menu, or stop a running recording
+skreenshot                          # open the menu, or close it if it is open
 skreenshot region                   # select a region
 skreenshot fullscreen               # the focused output
 skreenshot window                   # pick a window

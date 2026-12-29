@@ -50,6 +50,9 @@ pub struct Theme {
     pub on_primary: Color,
     pub secondary_container: Color,
     pub on_secondary_container: Color,
+    pub error: Color,
+    pub on_error: Color,
+    pub error_container: Color,
 }
 
 impl Theme {
@@ -209,6 +212,9 @@ fn build(source: &str, scheme: Option<Scheme>) -> Theme {
     let text = pick("onSurface", 0xe7e9ee, 0x1a1d23);
     let container_highest = pick("surfaceContainerHighest", 0x2f3544, 0xd8dde8);
     let variant = pick("onSurfaceVariant", 0xc0c4d0, 0x444854);
+    // Optional roles: a scheme without them uses the same colours in both modes.
+    let optional =
+        |role: &str, fallback: u32| scheme.colours.get(role).copied().unwrap_or(Color::hex(fallback));
     Theme {
         source,
         surface: pick("surface", 0x151820, 0xf7f8fa),
@@ -220,6 +226,9 @@ fn build(source: &str, scheme: Option<Scheme>) -> Theme {
         on_primary: pick("onPrimary", 0x1f2f54, 0xffffff),
         secondary_container: pick("secondaryContainer", 0x3e4a66, 0xc9d5f2),
         on_secondary_container: pick("onSecondaryContainer", 0xdbe4ff, 0x1f2f54),
+        error: optional("error", 0xff9ba6),
+        on_error: optional("onError", 0x5e001c),
+        error_container: optional("errorContainer", 0xd73357),
     }
 }
 
@@ -266,6 +275,9 @@ mod tests {
         assert_eq!(t.on_primary, Color::WHITE);
         assert_eq!(t.secondary_container, Color::hex(0xc9d5f2));
         assert_eq!(t.on_secondary_container, Color::hex(0x1f2f54));
+        assert_eq!(t.error, Color::hex(0xff9ba6));
+        assert_eq!(t.on_error, Color::hex(0x5e001c));
+        assert_eq!(t.error_container, Color::hex(0xd73357));
     }
 
     #[test]
@@ -276,6 +288,26 @@ mod tests {
         assert_eq!(t.text, Color::hex(0xe7e9ee));
         assert_eq!(t.on_primary, Color::hex(0x1f2f54));
         assert_eq!(t.on_secondary_container, Color::hex(0xdbe4ff));
+        assert_eq!(t.error, Color::hex(0xff9ba6));
+        assert_eq!(t.on_error, Color::hex(0x5e001c));
+        assert_eq!(t.error_container, Color::hex(0xd73357));
+    }
+
+    #[test]
+    fn error_roles_are_read_in_both_shapes() {
+        let camel = scheme_theme(
+            r##"{"mode":"dark","colours":{"error":"#111111","onError":"222222","errorContainer":"333333"}}"##,
+        );
+        assert_eq!(camel.error, Color::hex(0x111111));
+        assert_eq!(camel.on_error, Color::hex(0x222222));
+        assert_eq!(camel.error_container, Color::hex(0x333333));
+
+        let dms = scheme_theme(
+            r#"{"mode":"dark","colors":{"dark":{"error":"444444","on_error":"555555","error_container":"666666"}}}"#,
+        );
+        assert_eq!(dms.error, Color::hex(0x444444));
+        assert_eq!(dms.on_error, Color::hex(0x555555));
+        assert_eq!(dms.error_container, Color::hex(0x666666));
     }
 
     #[test]

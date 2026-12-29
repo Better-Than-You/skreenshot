@@ -12,6 +12,7 @@ mod ui;
 mod wm;
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
@@ -30,7 +31,7 @@ const HELP: &str = "\
 skreenshot: screenshots and screen recordings for Hyprland, niri and MangoWM
 
 Usage:
-  skreenshot                          open the menu (stops the recording if one is running)
+  skreenshot                          open the menu, or close it if it is open
   skreenshot region                   select a region
   skreenshot fullscreen               the focused output
   skreenshot window                   pick a window
@@ -194,6 +195,8 @@ enum Job {
         options: RecordOptions,
         cursor: bool,
     },
+    StopRecording,
+    DiscardRecording,
 }
 
 fn main() {
@@ -234,7 +237,6 @@ fn main() {
 fn run(command: Command) -> Result<(), String> {
     let recording = record::is_running();
     match &command {
-        Command::Menu(_) if recording => return record::stop(),
         Command::Record(_, Action::Stop, _) => return record::stop(),
         Command::Record(_, Action::Toggle, _) if recording => return record::stop(),
         Command::Record(_, Action::Open, _) if recording => return Err(ALREADY_RUNNING.into()),
@@ -247,8 +249,7 @@ fn run(command: Command) -> Result<(), String> {
     }
     config.create_files();
     let mut state = State::load();
-    // Another overlay is open (the keybind was pressed twice): leave quietly.
-    let Some(lock) = ui_lock()? else { return Ok(()) };
+    let Some(lock) = ui_lock(&command)? else { return Ok(()) };
     let job = plan(command, &config, &mut state);
     drop(lock);
     match job? {
@@ -257,18 +258,50 @@ fn run(command: Command) -> Result<(), String> {
     }
 }
 
-/// Non-blocking lock held while overlays are on screen. `None` means another one holds it.
-fn ui_lock() -> Result<Option<File>, String> {
+/// Non-blocking lock held while overlays are on screen. Its file holds the holder's PID, so a
+/// plain `skreenshot` can close the menu that is open. The file is emptied before the lock is
+/// released.
+struct UiLock(File);
+
+impl Drop for UiLock {
+    fn drop(&mut self) {
+        let _ = self.0.set_len(0);
+    }
+}
+
+/// `None` means another overlay holds the lock: the menu closes it, and any other command leaves.
+fn ui_lock(command: &Command) -> Result<Option<UiLock>, String> {
     let path = record::state_dir()?.join("ui.lock");
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     // SAFETY: flock only uses the descriptor, which `file` keeps open.
     let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    Ok(locked.then_some(file))
+    if !locked {
+        if matches!(command, Command::Menu(_)) {
+            signal_holder(&path);
+        }
+        return Ok(None);
+    }
+    overlay::close_on_signal();
+    file.set_len(0)
+        .and_then(|()| write!(file, "{}", std::process::id()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(Some(UiLock(file)))
+}
+
+/// Asks the overlay that holds the lock to close, with SIGUSR1.
+fn signal_holder(path: &std::path::Path) {
+    let pid: i32 = match std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse().ok()) {
+        Some(pid) if pid > 1 => pid,
+        _ => return,
+    };
+    // SAFETY: a plain kill; a PID that has already exited just fails.
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
 }
 
 /// Shows whatever overlays the command needs and returns the job, or `None` when cancelled.
@@ -301,6 +334,7 @@ fn shot_tool(target: &ShotTarget, wm: Wm) -> Option<&'static str> {
 fn menu_tool(action: &MenuAction, wm: Wm) -> Option<&'static str> {
     match action {
         MenuAction::ShotWindow if wm == Wm::Niri => None,
+        MenuAction::StopRecording | MenuAction::DiscardRecording => None,
         MenuAction::ShotRegion
         | MenuAction::ShotFullscreen(_)
         | MenuAction::ShotWindow
@@ -359,6 +393,8 @@ fn menu(config: &Config, state: &mut State, opts: Options) -> Result<Option<Job>
         MenuAction::RecordRegion => region_recording(theme, record, state.last_region),
         MenuAction::RecordFullscreen(name) => Ok(Some(output_recording(name, record))),
         MenuAction::RecordWindow => window_recording(theme, record),
+        MenuAction::StopRecording => Ok(Some(Job::StopRecording)),
+        MenuAction::DiscardRecording => Ok(Some(Job::DiscardRecording)),
     }
 }
 
@@ -493,6 +529,8 @@ fn execute(config: &Config, job: Job) -> Result<(), String> {
             wm::niri_shoot_window(id, Some(&path), cursor)
         }
         Job::Record { source, options, cursor } => record::start(config, &source, options, cursor),
+        Job::StopRecording => record::stop(),
+        Job::DiscardRecording => record::discard(),
     }
 }
 

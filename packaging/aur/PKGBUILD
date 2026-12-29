@@ -1,6 +1,6 @@
 # Maintainer: BetterThanYou <phoenixb006 at gmail dot com>
 pkgname=skreenshot
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Fast screenshot and screen recording launcher for Hyprland, niri and MangoWM"
 arch=('x86_64')

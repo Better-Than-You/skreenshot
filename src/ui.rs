@@ -111,6 +111,11 @@ pub trait Screen {
     /// `on` is the output whose surface received the event.
     fn event(&mut self, on: &Output, event: Event) -> Flow<Self::Out>;
 
+    /// Called after every wake-up, at least every 200 ms, for state that changes without input.
+    fn tick(&mut self) -> Flow<Self::Out> {
+        Flow::Idle
+    }
+
     /// Paints one output. `canvas` starts fully transparent and uses coordinates local to `on`.
     /// `now` is time since the overlay opened. Returns true while an animation needs more frames.
     fn paint(&mut self, on: &Output, canvas: &mut Canvas, now: Duration) -> bool;

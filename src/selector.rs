@@ -758,6 +758,9 @@ mod tests {
             on_primary: Color::hex(0x53170e),
             secondary_container: Color::hex(0xa0655a),
             on_secondary_container: Color::hex(0xffffff),
+            error: Color::hex(0xff9ba6),
+            on_error: Color::hex(0x5e001c),
+            error_container: Color::hex(0xd73357),
         }
     }
 

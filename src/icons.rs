@@ -17,6 +17,10 @@ pub enum Icon {
     Movie,
     ArrowDown,
     ArrowUp,
+    Pause,
+    Play,
+    Stop,
+    Close,
 }
 
 pub const SLASH: &str = "M4 3l17 17";
@@ -40,6 +44,10 @@ impl Icon {
             Icon::Movie => "M4 9h16v10H4z M4 9l1.5-4H20v4 M10 5L8.5 9 M15 5l-1.5 4",
             Icon::ArrowDown => "M7 10l5 5 5-5",
             Icon::ArrowUp => "M7 15l5-5 5 5",
+            Icon::Pause => "M4 4h5v16H4z M15 4h5v16h-5z",
+            Icon::Play => "M8 5l11 7-11 7z",
+            Icon::Stop => "M5 5h14v14H5z",
+            Icon::Close => "M5 5l14 14 M19 5L5 19",
         }
     }
 }

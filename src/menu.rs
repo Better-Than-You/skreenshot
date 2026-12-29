@@ -1,4 +1,4 @@
-//! The menu panel: Screenshot and Screen Recording tabs.
+//! The menu panel: Screenshot and Screen Recording tabs. While a recording runs, the recording tab shows its status.
 
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use crate::audio::{self, Devices};
 use crate::canvas::{self, Canvas, Weight};
 use crate::config::{Container, Device, RecordOptions};
 use crate::icons::Icon;
+use crate::record::{self, Status};
 use crate::theme::{Color, DIM, Theme};
 use crate::ui::{Cursor, Event, Flow, Key, Mods, Output, Point, Rect, Screen};
 
@@ -21,6 +22,8 @@ pub enum MenuAction {
     RecordRegion,
     RecordFullscreen(String),
     RecordWindow,
+    StopRecording,
+    DiscardRecording,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +61,10 @@ pub enum Control {
     Format,
     Container(Container),
     Fps(u32),
+    /// The status view's buttons, shown while a recording runs.
+    Pause,
+    Stop,
+    Discard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +121,12 @@ const DROP_PAD: f32 = 6.0;
 const DROP_GAP: f32 = 6.0;
 /// The list never goes below this distance from the bottom of the output.
 const DROP_MARGIN: f32 = 8.0;
+const WHITE: Color = Color::hex(0xffffff);
+const STATUS_CARD: Rect = Rect::new(PAD, 69.0, CONTENT_W, 141.0);
+const STATUS_INFO: Rect = Rect::new(PAD, 212.0, CONTENT_W, 136.0);
+/// Pause, Stop and Discard: 40 px squares, 44 px apart.
+const BUTTON_XS: [f32; 3] = [187.0, 231.0, 275.0];
+const BUTTON_Y: f32 = 139.0;
 
 fn item(control: Control, rect: Rect, enabled: bool, radius: f32) -> Item {
     Item { control, rect, enabled, radius }
@@ -208,12 +221,14 @@ fn side_items(items: &mut Vec<Item>, on: bool, toggle: Control, field: Control, 
 }
 
 /// Pure layout in panel-local coordinates. Painting, hit testing and focus all use this list.
+/// `recording` true: the Recording tab shows the status view instead of the setup.
 pub fn layout_for(
     page: Page,
     expanded: bool,
     outputs: &[Output],
     has_last_region: bool,
     options: &RecordOptions,
+    recording: bool,
     measure: Measure,
 ) -> Layout {
     let mut items = vec![
@@ -248,6 +263,11 @@ pub fn layout_for(
             chip_pixels = pixels;
             for (i, rect) in chips.into_iter().enumerate() {
                 items.push(item(Control::Chip(i), rect, true, 20.0));
+            }
+        }
+        Page::Recording if recording => {
+            for (x, c) in BUTTON_XS.into_iter().zip([Control::Pause, Control::Stop, Control::Discard]) {
+                items.push(item(c, Rect::new(x, BUTTON_Y, 40.0, 40.0), true, 16.0));
             }
         }
         Page::Recording => {
@@ -315,6 +335,33 @@ fn place(r: Rect, o: Point) -> Rect {
     r.translate(o.x, o.y)
 }
 
+/// "MM:SS", or "H:MM:SS" from one hour.
+fn elapsed_text(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Whether the status view would look different. The clock only counts whole seconds.
+fn visibly_changed(a: Option<&Status>, b: Option<&Status>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            x.elapsed.as_secs() != y.elapsed.as_secs()
+                || x.paused != y.paused
+                || x.area != y.area
+                || x.mic != y.mic
+                || x.audio != y.audio
+                || x.container != y.container
+                || x.fps != y.fps
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     Mic,
@@ -352,6 +399,13 @@ pub struct Menu {
     measure: fn(&str, f32, Weight) -> f32,
     /// Loads the devices every time a device list opens.
     list_devices: fn() -> Result<Devices, String>,
+    /// Re-read on every tick and after a pause.
+    read_status: fn() -> Option<Status>,
+    toggle_pause: fn() -> Result<(), String>,
+    /// Set while a recording runs; the Recording tab then shows the status view.
+    status: Option<Status>,
+    /// The first Discard press sets it; the next Discard press discards.
+    discard_armed: bool,
     outputs: Vec<Output>,
     /// Index into `outputs` of the output that shows the panel.
     active: usize,
@@ -372,9 +426,16 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// `has_last_region` false disables that tile.
+    /// `has_last_region` false disables that tile. A running recording opens the menu on its status view.
     pub fn new(theme: Theme, options: RecordOptions, has_last_region: bool) -> Self {
-        Self::with_measure(theme, options, has_last_region, canvas::measure)
+        Self::with_measure(
+            theme,
+            options,
+            has_last_region,
+            canvas::measure,
+            record::status,
+            record::toggle_pause,
+        )
     }
 
     fn with_measure(
@@ -382,16 +443,25 @@ impl Menu {
         options: RecordOptions,
         has_last_region: bool,
         measure: fn(&str, f32, Weight) -> f32,
+        read_status: fn() -> Option<Status>,
+        toggle_pause: fn() -> Result<(), String>,
     ) -> Self {
+        let status = read_status();
+        let recording = status.is_some();
+        let page = if recording { Page::Recording } else { Page::Screenshot };
         Self {
             options,
             theme,
             has_last_region,
             measure,
             list_devices: audio::list,
+            read_status,
+            toggle_pause,
+            status,
+            discard_armed: false,
             outputs: Vec::new(),
             active: 0,
-            page: Page::Screenshot,
+            page,
             expanded: false,
             open: None,
             list_closed: false,
@@ -399,10 +469,11 @@ impl Menu {
             pressed: None,
             press_outside: false,
             // Starts on Region without a visible ring, so Enter straight after opening captures a region.
-            focus: Some(Control::Tile(Tile::Region)),
+            // A recording starts on Stop instead, with no slide.
+            focus: Some(if recording { Control::Stop } else { Control::Tile(Tile::Region) }),
             keyboard_used: false,
             slide: None,
-            last_pos: 0.0,
+            last_pos: target(page),
         }
     }
 
@@ -414,6 +485,7 @@ impl Menu {
             &self.outputs,
             self.has_last_region,
             &self.options,
+            self.status.is_some(),
             &self.measure,
         );
         let geometry = self.drop_geometry(&lay);
@@ -506,7 +578,17 @@ impl Menu {
         Flow::Redraw
     }
 
+    /// Any activation other than a second Discard disarms Discard.
     fn activate(&mut self, c: Control) -> Flow<MenuAction> {
+        let disarm = std::mem::take(&mut self.discard_armed);
+        if disarm && c == Control::Discard {
+            return Flow::Done(MenuAction::DiscardRecording);
+        }
+        let flow = self.activate_control(c);
+        if disarm && flow == Flow::Idle { Flow::Redraw } else { flow }
+    }
+
+    fn activate_control(&mut self, c: Control) -> Flow<MenuAction> {
         match c {
             Control::Page(p) => self.select_page(p),
             Control::Tile(t) => self.action(t).map_or(Flow::Idle, Flow::Done),
@@ -545,6 +627,41 @@ impl Menu {
                 self.options.fps = f;
                 Flow::Redraw
             }
+            Control::Pause => {
+                if let Err(e) = (self.toggle_pause)() {
+                    eprintln!("skreenshot: {e}");
+                }
+                self.sync();
+                Flow::Redraw
+            }
+            Control::Stop => Flow::Done(MenuAction::StopRecording),
+            Control::Discard => {
+                self.discard_armed = true;
+                Flow::Redraw
+            }
+        }
+    }
+
+    /// Re-reads the status. Returns whether the view looks different. Starting or ending a recording
+    /// changes the layout, so it also closes the open list or disarms Discard and settles focus.
+    fn sync(&mut self) -> bool {
+        let next = (self.read_status)();
+        let changed = visibly_changed(self.status.as_ref(), next.as_ref());
+        let (was, is) = (self.status.is_some(), next.is_some());
+        self.status = next;
+        match (was, is) {
+            (true, false) => {
+                self.discard_armed = false;
+                self.settle_focus();
+                true
+            }
+            (false, true) => {
+                self.open = None;
+                self.expanded = false;
+                self.settle_focus();
+                true
+            }
+            _ => changed,
         }
     }
 
@@ -628,7 +745,9 @@ impl Menu {
         }
         match k {
             Key::Escape => {
-                if self.open.is_some() {
+                if std::mem::take(&mut self.discard_armed) {
+                    Flow::Redraw
+                } else if self.open.is_some() {
                     self.close_list();
                     Flow::Redraw
                 } else {
@@ -724,24 +843,30 @@ impl Menu {
             th.container_high
         };
         c.round_rect(track, [21.0; 4], track_fill);
+        // While recording, the pill slides from primary to error as the Recording tab is reached.
+        let recording = self.status.is_some();
         let hl = Rect::new(track.x + 3.0 + 235.0 * pos, track.y + 3.0, 235.0, 36.0);
-        c.round_rect(hl, [18.0; 4], th.primary);
+        let pill = if recording { mix(th.primary, th.error, pos) } else { th.primary };
+        c.round_rect(hl, [18.0; 4], pill);
+        let rec_label = if recording { "Recording..." } else { "Screen Recording" };
+        let rec_on = if recording { th.on_error } else { th.on_primary };
         let tabs = [
-            (Page::Screenshot, Icon::Camera, "Screenshot", 1.0 - pos),
-            (Page::Recording, Icon::Video, "Screen Recording", pos),
+            (Page::Screenshot, Icon::Camera, "Screenshot", 1.0 - pos, th.on_primary),
+            (Page::Recording, Icon::Video, rec_label, pos, rec_on),
         ];
-        for (page, icon, text, sel) in tabs {
-            let color = mix(th.text_variant, th.on_primary, sel);
+        for (page, icon, text, sel, on) in tabs {
+            let color = mix(th.text_variant, on, sel);
+            let weight = if sel >= 0.5 { Weight::Bold } else { Weight::Medium };
             let half = lay
                 .items
                 .iter()
                 .find(|i| i.control == Control::Page(page))
                 .map_or(track, |i| place(i.rect, o));
-            let group = 26.0 + (self.measure)(text, 14.0, Weight::Bold);
+            let group = 26.0 + (self.measure)(text, 14.0, weight);
             let left = half.x + (half.w - group) / 2.0;
             let cy = half.y + half.h / 2.0;
             c.icon(icon, Point { x: left + 9.0, y: cy }, 18.0, color, false);
-            c.text(text, left + 26.0, cy, 14.0, Weight::Bold, color);
+            c.text(text, left + 26.0, cy, 14.0, weight, color);
             if let Some(i) = lay.items.iter().find(|i| i.control == Control::Page(page)) {
                 self.focus_ring(c, i, half);
             }
@@ -873,6 +998,76 @@ impl Menu {
         self.focus_ring(c, item, r);
     }
 
+    /// The red card with the elapsed time, and the info box under it. The buttons are drawn by `paint_content`.
+    fn paint_status(&self, c: &mut Canvas, o: Point, st: &Status) {
+        let th = &self.theme;
+        c.round_rect(place(STATUS_CARD, o), [18.0, 18.0, 5.0, 5.0], th.error_container);
+        let label = if self.discard_armed {
+            "PRESS AGAIN TO DISCARD"
+        } else if st.paused {
+            "PAUSED"
+        } else {
+            "RECORDING"
+        };
+        let time = (!self.discard_armed).then(|| elapsed_text(st.elapsed));
+        let label_w = (self.measure)(label, 14.0, Weight::Bold);
+        let time_w = time.as_ref().map_or(0.0, |t| 10.0 + (self.measure)(t, 22.0, Weight::Bold));
+        let total = 9.0 + 8.0 + label_w + time_w;
+        let x = o.x + PAD + (CONTENT_W - total) / 2.0;
+        let cy = o.y + 115.0;
+        c.round_rect(Rect::new(x, cy - 4.5, 9.0, 9.0), [4.5; 4], th.error);
+        c.text(label, x + 17.0, cy, 14.0, Weight::Bold, th.error);
+        if let Some(t) = time {
+            c.text(&t, x + 17.0 + label_w + 10.0, cy, 22.0, Weight::Bold, WHITE);
+        }
+
+        c.round_rect(place(STATUS_INFO, o), [5.0, 5.0, 18.0, 18.0], th.container_high);
+        let rows = [
+            (236.0, Icon::Window, th.primary, "Display", Some(st.area.clone()), false),
+            (265.0, Icon::Mic, th.text_variant, "Microphone", st.mic.clone(), st.mic.is_none()),
+            (293.0, Icon::Speaker, th.text_variant, "Audio", st.audio.clone(), st.audio.is_none()),
+            (
+                321.0,
+                Icon::Movie,
+                th.primary,
+                "Output Format",
+                Some(format!("{} · {} FPS", container_label(st.container), st.fps)),
+                false,
+            ),
+        ];
+        for (row_y, icon, color, label, value, slashed) in rows {
+            let cy = o.y + row_y;
+            c.icon(icon, Point { x: o.x + 33.0, y: cy }, 16.0, color, slashed);
+            c.text(label, o.x + 47.0, cy, 14.0, Weight::Medium, th.text_variant);
+            let (value, vcolor) = match value {
+                Some(v) => (v, th.text),
+                None => ("Off".to_string(), th.text_variant),
+            };
+            let text = canvas::ellipsize(&value, 14.0, Weight::Medium, 300.0);
+            let w = (self.measure)(&text, 14.0, Weight::Medium);
+            c.text(&text, o.x + 476.0 - w, cy, 14.0, Weight::Medium, vcolor);
+        }
+    }
+
+    /// Pause, Stop and Discard. Discard turns white and red once armed.
+    fn paint_button(&self, c: &mut Canvas, item: &Item, o: Point) {
+        let r = place(item.rect, o);
+        let th = &self.theme;
+        let (fill, fg, icon) = match item.control {
+            Control::Pause => {
+                let paused = self.status.as_ref().is_some_and(|s| s.paused);
+                let icon = if paused { Icon::Play } else { Icon::Pause };
+                (th.primary, th.surface, icon)
+            }
+            Control::Stop => (th.error, th.surface, Icon::Stop),
+            _ if self.discard_armed => (WHITE, th.error_container, Icon::Close),
+            _ => (th.text_variant.alpha(41), th.text_variant, Icon::Close),
+        };
+        c.round_rect(r, [16.0; 4], self.fill(item.control, fill));
+        c.icon(icon, r.center(), 20.0, fg, false);
+        self.focus_ring(c, item, r);
+    }
+
     fn paint_content(&self, c: &mut Canvas, o: Point, lay: &Layout) {
         let th = &self.theme;
         if let Some(row) = lay.output_row {
@@ -900,6 +1095,7 @@ impl Menu {
                 Control::Fps(f) => {
                     self.paint_segment(c, item, o, &f.to_string(), self.options.fps == f);
                 }
+                Control::Pause | Control::Stop | Control::Discard => self.paint_button(c, item, o),
                 Control::Page(_) | Control::Choice(_) => {}
             }
         }
@@ -1037,9 +1233,16 @@ impl Screen for Menu {
         let o = origin_for(on, lay.height);
         canvas.round_rect(place(Rect::new(0.0, 0.0, PANEL_W, lay.height), o), [PANEL_R; 4], me.theme.surface);
         me.paint_tabs(canvas, o, pos, &lay);
+        if let Some(st) = me.status.as_ref().filter(|_| me.page == Page::Recording) {
+            me.paint_status(canvas, o, st);
+        }
         me.paint_content(canvas, o, &lay);
         me.paint_dropdown(canvas, o, &lay);
         self.slide.is_some()
+    }
+
+    fn tick(&mut self) -> Flow<MenuAction> {
+        if self.sync() { Flow::Redraw } else { Flow::Idle }
     }
 
     fn cursor(&self) -> Cursor {
@@ -1067,6 +1270,9 @@ mod tests {
             on_primary: Color::hex(0x53170e),
             secondary_container: Color::hex(0xa0655a),
             on_secondary_container: Color::hex(0xffffff),
+            error: Color::hex(0xff9ba6),
+            on_error: Color::hex(0x5e001c),
+            error_container: Color::hex(0xd73357),
         }
     }
 
@@ -1104,8 +1310,41 @@ mod tests {
         Ok(Devices { inputs, outputs: Vec::new() })
     }
 
+    fn no_status() -> Option<Status> {
+        None
+    }
+
+    fn running_status() -> Option<Status> {
+        Some(sample(false))
+    }
+
+    fn no_toggle() -> Result<(), String> {
+        Ok(())
+    }
+
+    fn sample(paused: bool) -> Status {
+        Status {
+            elapsed: Duration::from_secs(754),
+            paused,
+            area: "682 × 468".into(),
+            mic: None,
+            audio: None,
+            container: Container::Mp4,
+            fps: 60,
+        }
+    }
+
     fn menu(has_last: bool) -> Menu {
-        let mut m = Menu::with_measure(theme(), RecordOptions::default(), has_last, fake);
+        let mut m =
+            Menu::with_measure(theme(), RecordOptions::default(), has_last, fake, no_status, no_toggle);
+        m.outputs(&[out("eDP-1")]);
+        m
+    }
+
+    /// A menu that starts while a recording runs.
+    fn running_menu() -> Menu {
+        let mut m =
+            Menu::with_measure(theme(), RecordOptions::default(), true, fake, running_status, no_toggle);
         m.outputs(&[out("eDP-1")]);
         m
     }
@@ -1119,7 +1358,7 @@ mod tests {
     }
 
     fn lay(page: Page, expanded: bool, outputs: &[Output], has_last: bool) -> Layout {
-        layout_for(page, expanded, outputs, has_last, &RecordOptions::default(), &fake)
+        layout_for(page, expanded, outputs, has_last, &RecordOptions::default(), false, &fake)
     }
 
     fn has(m: &Menu, c: Control) -> bool {
@@ -1566,7 +1805,7 @@ mod tests {
     fn list_near_the_bottom_edge_is_capped() {
         let tall =
             Output { name: "eDP-1".into(), rect: Rect::new(0.0, 0.0, 900.0, 620.0), pixels: (1920, 1080) };
-        let mut m = Menu::with_measure(theme(), RecordOptions::default(), true, fake);
+        let mut m = Menu::with_measure(theme(), RecordOptions::default(), true, fake, no_status, no_toggle);
         m.outputs(std::slice::from_ref(&tall));
         m.select_page(Page::Recording);
         m.list_devices = many_list;
@@ -1585,7 +1824,7 @@ mod tests {
 
         let short =
             Output { name: "eDP-1".into(), rect: Rect::new(0.0, 0.0, 900.0, 200.0), pixels: (1920, 1080) };
-        let mut m = Menu::with_measure(theme(), RecordOptions::default(), true, fake);
+        let mut m = Menu::with_measure(theme(), RecordOptions::default(), true, fake, no_status, no_toggle);
         m.outputs(std::slice::from_ref(&short));
         m.select_page(Page::Recording);
         m.list_devices = many_list;
@@ -1615,6 +1854,54 @@ mod tests {
         assert!(!has(&m, Control::Choice(0)));
     }
 
+    #[test]
+    fn recording_opens_on_its_status_view_with_stop_focused() {
+        let m = running_menu();
+        assert_eq!(m.page, Page::Recording);
+        assert_eq!(m.focus, Some(Control::Stop));
+        assert!(m.slide.is_none(), "the highlighter starts in place");
+        assert!(has(&m, Control::Pause) && has(&m, Control::Discard));
+        assert!(!has(&m, Control::Tile(Tile::Region)), "no setup tiles while recording");
+        assert_eq!(m.layout_now().height, 361.0);
+    }
+
+    #[test]
+    fn enter_on_stop_stops_the_recording() {
+        let mut m = running_menu();
+        assert_eq!(key(&mut m, Key::Enter), Flow::Done(MenuAction::StopRecording));
+    }
+
+    #[test]
+    fn discard_needs_two_activations() {
+        let mut m = running_menu();
+        assert_eq!(click_control(&mut m, Control::Discard), Flow::Redraw);
+        assert!(m.discard_armed);
+        assert_eq!(click_control(&mut m, Control::Discard), Flow::Done(MenuAction::DiscardRecording));
+    }
+
+    #[test]
+    fn other_activation_or_escape_disarms_discard() {
+        let mut m = running_menu();
+        click_control(&mut m, Control::Discard);
+        assert_eq!(click_control(&mut m, Control::Pause), Flow::Redraw);
+        assert!(!m.discard_armed);
+        click_control(&mut m, Control::Discard);
+        assert_eq!(key(&mut m, Key::Escape), Flow::Redraw, "Escape disarms instead of closing");
+        assert!(!m.discard_armed);
+    }
+
+    #[test]
+    fn tick_after_the_recording_ends_restores_the_setup_view() {
+        let mut m = running_menu();
+        m.discard_armed = true;
+        m.read_status = no_status;
+        assert_eq!(m.tick(), Flow::Redraw);
+        assert!(m.status.is_none() && !m.discard_armed);
+        assert!(has(&m, Control::Tile(Tile::Region)));
+        assert!(!has(&m, Control::Stop));
+        assert_eq!(m.tick(), Flow::Idle);
+    }
+
     type Setup = fn(&mut Menu);
 
     #[test]
@@ -1634,12 +1921,28 @@ mod tests {
             on_primary: Color::hex(0x53170e),
             secondary_container: Color::hex(0xa0655a),
             on_secondary_container: Color::hex(0xffffff),
+            error: Color::hex(0xff9ba6),
+            on_error: Color::hex(0x5e001c),
+            error_container: Color::hex(0xd73357),
         };
         let o =
             Output { name: "eDP-1".into(), rect: Rect::new(0.0, 0.0, 900.0, 620.0), pixels: (1920, 1080) };
         let scale = 1.1_f32;
         let (w, h) = ((900.0 * scale) as u32, (620.0 * scale) as u32);
-        let states: [(&str, Setup); 6] = [
+        let states: [(&str, Setup); 9] = [
+            ("recording-running", |m| {
+                m.page = Page::Recording;
+                m.status = Some(sample(false));
+            }),
+            ("recording-paused", |m| {
+                m.page = Page::Recording;
+                m.status = Some(sample(true));
+            }),
+            ("recording-discard", |m| {
+                m.page = Page::Recording;
+                m.status = Some(sample(false));
+                m.discard_armed = true;
+            }),
             ("screenshot", |_| {}),
             ("recording", |m| m.page = Page::Recording),
             ("recording-mic-format", |m| {
@@ -1664,7 +1967,14 @@ mod tests {
             }),
         ];
         for (name, setup) in states {
-            let mut m = Menu::new(theme.clone(), RecordOptions::default(), true);
+            let mut m = Menu::with_measure(
+                theme.clone(),
+                RecordOptions::default(),
+                true,
+                canvas::measure,
+                no_status,
+                no_toggle,
+            );
             m.outputs(std::slice::from_ref(&o));
             setup(&mut m);
             let mut buf = vec![0u8; (w * h * 4) as usize];
