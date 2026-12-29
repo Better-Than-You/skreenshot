@@ -126,14 +126,39 @@ are welcome in the [issues](https://github.com/Better-Than-You/skreenshot/issues
 
 ## Install
 
-Build it from source. On Arch:
+Both ways need these at run time. On Arch:
 
 ```sh
-sudo pacman -S --needed base-devel git rust libxkbcommon fontconfig grim wl-clipboard libnotify xdg-utils
+sudo pacman -S --needed libxkbcommon fontconfig grim wl-clipboard libnotify xdg-utils
+```
+
+### Prebuilt binary (x86_64)
+
+Download the archive and its checksum from the
+[latest release](https://github.com/Better-Than-You/skreenshot/releases/latest),
+then, in the folder you saved them to:
+
+```sh
+sha256sum -c skreenshot-0.1.0-x86_64-linux.tar.gz.sha256
+tar -xzf skreenshot-0.1.0-x86_64-linux.tar.gz
+cd skreenshot-0.1.0-x86_64-linux
+make install
+```
+
+`make install` only copies the files; nothing is compiled. It needs `make`
+(`sudo pacman -S --needed make`). Check that `~/.local/bin` is in your `PATH`.
+The binary needs glibc 2.34 or newer.
+
+### Build from source
+
+```sh
+sudo pacman -S --needed base-devel git rust
 git clone https://github.com/Better-Than-You/skreenshot.git
 cd skreenshot
 make && make install
 ```
+
+### Where it goes
 
 This installs to `~/.local`. To install somewhere else, use
 `sudo make PREFIX=/usr/local install`. `make uninstall`, with the same `PREFIX`,
