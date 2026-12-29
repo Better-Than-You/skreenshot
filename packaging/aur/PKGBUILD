@@ -11,8 +11,7 @@ makedepends=('cargo')
 optdepends=('gpu-screen-recorder: screen recording')
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Placeholder: run updpkgsums once the v0.1.0 tag is public
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('019c52b2f3a38f3c3834297f6eea1382545a6ad2055ba54691e60cbad05773d0')
 
 prepare() {
     cd "$pkgname-$pkgver"

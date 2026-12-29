@@ -18,6 +18,6 @@ pkgbase = skreenshot
 	optdepends = gpu-screen-recorder: screen recording
 	options = !debug
 	source = skreenshot-0.1.0.tar.gz::https://github.com/Better-Than-You/skreenshot/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 019c52b2f3a38f3c3834297f6eea1382545a6ad2055ba54691e60cbad05773d0
 
 pkgname = skreenshot
