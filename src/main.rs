@@ -241,6 +241,11 @@ fn run(command: Command) -> Result<(), String> {
         _ => {}
     }
     let config = Config::load();
+    if let Some(message) = config::broken() {
+        eprintln!("skreenshot: {message}");
+        capture::notify("skreenshot", &message, None, None);
+    }
+    config.create_files();
     let mut state = State::load();
     // Another overlay is open (the keybind was pressed twice): leave quietly.
     let Some(lock) = ui_lock()? else { return Ok(()) };
@@ -331,12 +336,15 @@ fn load_theme(config: &Config, opts: Options) -> Theme {
 
 fn menu(config: &Config, state: &mut State, opts: Options) -> Result<Option<Job>, String> {
     let theme = load_theme(config, opts);
-    let mut screen = Menu::new(theme.clone(), state.record.clone(), state.last_region.is_some());
+    let mut start = state.record.clone();
+    config.video.apply(&mut start);
+    let mut screen = Menu::new(theme.clone(), start.clone(), state.last_region.is_some());
     let picked = overlay::run(&mut screen, Scope::Focused);
-    if screen.options != state.record {
-        state.record = screen.options.clone();
+    if screen.options != start {
+        state.record.remember(&start, &screen.options);
         state.save();
     }
+    let record = screen.options.clone();
     let Some(action) = picked? else { return Ok(None) };
     if let Some(tool) = menu_tool(&action, Wm::detect()) {
         check_tool(tool)?;
@@ -348,9 +356,9 @@ fn menu(config: &Config, state: &mut State, opts: Options) -> Result<Option<Job>
         MenuAction::ShotLastRegion => last_region(state, opts).map(Some),
         MenuAction::ShotAllOutputs => Ok(Some(shot_job(capture::Source::AllOutputs, opts))),
         MenuAction::ShotOutput(name) => Ok(Some(output_shot(name, opts))),
-        MenuAction::RecordRegion => region_recording(theme, state.record.clone(), state.last_region),
-        MenuAction::RecordFullscreen(name) => Ok(Some(output_recording(name, state.record.clone()))),
-        MenuAction::RecordWindow => window_recording(theme, state.record.clone()),
+        MenuAction::RecordRegion => region_recording(theme, record, state.last_region),
+        MenuAction::RecordFullscreen(name) => Ok(Some(output_recording(name, record))),
+        MenuAction::RecordWindow => window_recording(theme, record),
     }
 }
 
@@ -377,7 +385,8 @@ fn record_job(
     opts: Options,
 ) -> Result<Option<Job>, String> {
     let theme = || load_theme(config, opts);
-    let options = state.record.clone();
+    let mut options = state.record.clone();
+    config.video.apply(&mut options);
     match target {
         RecordTarget::Region => region_recording(theme(), options, state.last_region),
         RecordTarget::Window => window_recording(theme(), options),
@@ -480,7 +489,7 @@ fn execute(config: &Config, job: Job) -> Result<(), String> {
             if copy_only {
                 return wm::niri_shoot_window(id, None, cursor);
             }
-            let path: PathBuf = capture::new_path(&config.screenshot_dir, "screenshot", "png")?;
+            let path: PathBuf = capture::new_path(&config.screenshot_dir, &config.screenshot_name, "png")?;
             wm::niri_shoot_window(id, Some(&path), cursor)
         }
         Job::Record { source, options, cursor } => record::start(config, &source, options, cursor),

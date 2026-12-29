@@ -1,0 +1,41 @@
+# Maintainer: BetterThanYou <phoenixb006 at gmail dot com>
+pkgname=skreenshot
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast screenshot and screen recording launcher for Hyprland, niri and MangoWM"
+arch=('x86_64')
+url="https://github.com/Better-Than-You/skreenshot"
+license=('MIT')
+depends=('glibc' 'libgcc' 'libxkbcommon' 'fontconfig' 'ttf-font' 'grim' 'wl-clipboard' 'libnotify' 'xdg-utils')
+makedepends=('cargo')
+optdepends=('gpu-screen-recorder: screen recording')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Placeholder: run updpkgsums once the v0.1.0 tag is public
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make DESTDIR="$pkgdir" PREFIX=/usr install
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

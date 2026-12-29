@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="skreenshot logo">
+  <rect width="128" height="128" rx="30" fill="#130d0b"/>
+  <g transform="translate(19 19) scale(4)" fill="none" stroke="#ff9e8d" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M4 8.5V4h4.5 M13.5 4H18v4.5 M4 13.5V18h4.5"/>
+    <path d="M17 13v8 M13 17h8" stroke="#ffffff"/>
+  </g>
+</svg>

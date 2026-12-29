@@ -80,6 +80,7 @@ pub enum Scope {
 /// Blocks until the screen finishes. `Ok(None)` means cancelled. On return every surface is gone
 /// from the display, so a capture started now does not contain the overlay.
 pub fn run<S: Screen>(screen: &mut S, scope: Scope) -> Result<Option<S::Out>, String> {
+    crate::canvas::load_fonts()?;
     run_until(screen, scope, None)
 }
 

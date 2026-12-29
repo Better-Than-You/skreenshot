@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -394,21 +395,61 @@ fn rounded_path(x0: f32, y0: f32, x1: f32, y1: f32, r: [f32; 4]) -> Option<Path>
     pb.finish()
 }
 
-static MEDIUM: OnceLock<Font> = OnceLock::new();
-static BOLD: OnceLock<Font> = OnceLock::new();
+struct Fonts {
+    medium: Font,
+    bold: Font,
+    /// Both weights came from one file (no bold face, or a variable font), so bold is drawn thicker.
+    fake_bold: bool,
+}
 
-fn load_font(bytes: &'static [u8]) -> Font {
-    Font::from_bytes(bytes, FontSettings::default()).expect("embedded font is valid")
+const FONT_HINT: &str = "Choose another sans-serif font; `fc-match sans-serif` shows the current one";
+
+static FONTS: OnceLock<Result<Fonts, String>> = OnceLock::new();
+
+/// The user's `sans-serif` face at `weight`, as fontconfig picks it: file path and face in the file.
+fn system_font(weight: &str) -> Result<(String, u32), String> {
+    let out = Command::new("fc-match")
+        .args(["-f", "%{index}\n%{file}", &format!("sans-serif:weight={weight}")])
+        .output()
+        .map_err(|e| format!("cannot run fc-match ({e}); install fontconfig"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (index, path) = text.split_once('\n').ok_or("fc-match found no font; install one")?;
+    // The upper half of the index names a variable font's instance, which fontdue cannot apply.
+    let index = index.parse::<u32>().map_err(|_| "fc-match gave no font index")? & 0xffff;
+    Ok((path.to_string(), index))
+}
+
+fn load_font((path, index): &(String, u32)) -> Result<Font, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read font {path}: {e}. {FONT_HINT}"))?;
+    // Substitution glyphs are only reachable through shaping, which we do not do.
+    let settings =
+        FontSettings { collection_index: *index, load_substitutions: false, ..FontSettings::default() };
+    Font::from_bytes(bytes, settings).map_err(|e| format!("cannot use font {path}: {e}. {FONT_HINT}"))
+}
+
+fn fonts() -> &'static Result<Fonts, String> {
+    FONTS.get_or_init(|| {
+        let (medium, bold) = (system_font("medium")?, system_font("bold")?);
+        let fake_bold = medium == bold;
+        // Parsing a full system font takes tens of milliseconds, so the two run side by side.
+        let (medium, bold) = std::thread::scope(|s| {
+            let bold = s.spawn(|| load_font(&bold));
+            (load_font(&medium), bold.join().expect("font thread"))
+        });
+        Ok(Fonts { medium: medium?, bold: bold?, fake_bold })
+    })
+}
+
+/// Loads the system font. Call before drawing, so that a failure can be reported.
+pub fn load_fonts() -> Result<(), String> {
+    fonts().as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 fn font(weight: Weight) -> &'static Font {
+    let fonts = fonts().as_ref().expect("load_fonts is checked before drawing");
     match weight {
-        Weight::Medium => {
-            MEDIUM.get_or_init(|| load_font(include_bytes!("../assets/fonts/GoogleSansFlex-500.ttf")))
-        }
-        Weight::Bold => {
-            BOLD.get_or_init(|| load_font(include_bytes!("../assets/fonts/GoogleSansFlex-700.ttf")))
-        }
+        Weight::Medium => &fonts.medium,
+        Weight::Bold => &fonts.bold,
     }
 }
 
@@ -439,7 +480,10 @@ fn glyph(font: &Font, c: char, px: f32, bold: bool, step: u8) -> Rc<Glyph> {
             return g.clone();
         }
         let (m, samples) = font.rasterize_subpixel(c, px);
-        let (width, bitmap) = shift_thirds(&samples, m.width, m.height, step as usize);
+        let (mut width, mut bitmap) = shift_thirds(&samples, m.width, m.height, step as usize);
+        if bold && fonts().as_ref().is_ok_and(|f| f.fake_bold) {
+            (width, bitmap) = embolden(&bitmap, width, m.height);
+        }
         let g = Rc::new(Glyph {
             xmin: m.xmin,
             ymin: m.ymin,
@@ -451,6 +495,21 @@ fn glyph(font: &Font, c: char, px: f32, bold: bool, step: u8) -> Rc<Glyph> {
         cache.borrow_mut().insert(key, g.clone());
         g
     })
+}
+
+/// Smears coverage one pixel to the right, for a system font without a bold face.
+fn embolden(src: &[u8], width: usize, height: usize) -> (usize, Vec<u8>) {
+    let new_w = width + 1;
+    let mut out = vec![0u8; new_w * height];
+    for row in 0..height {
+        for col in 0..width {
+            let v = src[row * width + col];
+            let at = row * new_w + col;
+            out[at] = out[at].max(v);
+            out[at + 1] = v / 2;
+        }
+    }
+    (new_w, out)
 }
 
 /// Turns fontdue's 3x-wide subpixel coverage into greyscale pixels, moved right by `step` samples.

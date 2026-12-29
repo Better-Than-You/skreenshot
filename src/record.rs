@@ -66,7 +66,7 @@ pub fn start(config: &Config, source: &Source, options: RecordOptions, cursor: b
         let devices = audio::list()?;
         if let Some(label) = audio::missing(&options, &devices) {
             return Err(format!(
-                "\"{label}\" is not connected. Choose another device in the Screen Recording menu."
+                "\"{label}\" is not connected. Choose another device in the Screen Recording menu, or change it in config.json."
             ));
         }
     }
@@ -74,7 +74,8 @@ pub fn start(config: &Config, source: &Source, options: RecordOptions, cursor: b
         Container::Webm => Some(webm_codec(&video_info()?)?),
         _ => None,
     };
-    let file = capture::new_path(&config.recording_dir, "recording", extension(options.container))?;
+    let file =
+        capture::new_path(&config.recording_dir, &config.recording_name, extension(options.container))?;
     let args = gsr_args(source, options.clone(), cursor, &file, webm)?;
 
     let log = File::create(dir.join(LOG_FILE)).map_err(|e| format!("cannot write the recorder log: {e}"))?;
@@ -275,7 +276,7 @@ pub fn gsr_args(
     ]);
     if options.container == Container::Webm {
         let codec = webm_codec
-            .ok_or("WebM needs a VP8 or VP9 encoder, which this GPU does not have. Choose MP4 or MKV.")?;
+            .ok_or("WebM needs a VP8 or VP9 encoder, which this GPU does not have. Choose MP4 or MKV in the menu or in config.json.")?;
         args.extend(["-k".into(), codec.into()]);
     }
     if let Some(source) = audio::source(&options) {
@@ -317,7 +318,7 @@ pub fn parse_region(text: &str) -> Option<Rect> {
 fn webm_codec(info: &str) -> Result<&'static str, String> {
     let codecs = info_section(info, "video_codecs");
     ["vp9", "vp8"].into_iter().find(|c| codecs.contains(c)).ok_or_else(|| {
-        "WebM needs a VP8 or VP9 encoder, which this GPU does not have. Choose MP4 or MKV.".into()
+        "WebM needs a VP8 or VP9 encoder, which this GPU does not have. Choose MP4 or MKV in the menu or in config.json.".into()
     })
 }
 

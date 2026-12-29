@@ -1,0 +1,23 @@
+pkgbase = skreenshot
+	pkgdesc = Fast screenshot and screen recording launcher for Hyprland, niri and MangoWM
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Better-Than-You/skreenshot
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	depends = glibc
+	depends = libgcc
+	depends = libxkbcommon
+	depends = fontconfig
+	depends = ttf-font
+	depends = grim
+	depends = wl-clipboard
+	depends = libnotify
+	depends = xdg-utils
+	optdepends = gpu-screen-recorder: screen recording
+	options = !debug
+	source = skreenshot-0.1.0.tar.gz::https://github.com/Better-Than-You/skreenshot/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+
+pkgname = skreenshot

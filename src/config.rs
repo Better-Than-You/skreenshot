@@ -1,5 +1,6 @@
 //! config.json (written by the user) and state.json (written by us).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -11,6 +12,39 @@ pub struct Config {
     pub theme: String,
     pub screenshot_dir: PathBuf,
     pub recording_dir: PathBuf,
+    /// strftime patterns for file names, without the extension.
+    pub screenshot_name: String,
+    pub recording_name: String,
+    pub video: VideoDefaults,
+}
+
+pub const SCREENSHOT_NAME: &str = "screenshot_%Y-%m-%d_%H-%M-%S";
+pub const RECORDING_NAME: &str = "recording_%Y-%m-%d_%H-%M-%S";
+
+/// The `video` object of config.json. A key that is set wins over the last choice made in the menu.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoDefaults {
+    pub container: Option<Container>,
+    pub fps: Option<u32>,
+    pub mic: Option<bool>,
+    pub audio: Option<bool>,
+    pub mic_device: Option<Device>,
+    pub audio_device: Option<Device>,
+}
+
+impl VideoDefaults {
+    pub fn apply(&self, options: &mut RecordOptions) {
+        options.container = self.container.unwrap_or(options.container);
+        options.fps = self.fps.unwrap_or(options.fps);
+        options.mic = self.mic.unwrap_or(options.mic);
+        options.audio = self.audio.unwrap_or(options.audio);
+        if let Some(d) = &self.mic_device {
+            options.mic_device = Some(d.clone());
+        }
+        if let Some(d) = &self.audio_device {
+            options.audio_device = Some(d.clone());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +87,21 @@ impl Default for RecordOptions {
     }
 }
 
+impl RecordOptions {
+    /// Takes over only what changed between `before` and `after`, so a value that came from
+    /// config.json is not remembered as the user's own choice.
+    pub fn remember(&mut self, before: &Self, after: &Self) {
+        macro_rules! take {
+            ($($field:ident),*) => {$(
+                if before.$field != after.$field {
+                    self.$field = after.$field.clone();
+                }
+            )*};
+        }
+        take!(mic, audio, mic_device, audio_device, container, fps);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub record: RecordOptions,
@@ -85,12 +134,17 @@ fn app_state_dir() -> PathBuf {
     xdg_dir("XDG_STATE_HOME", ".local/state").join("skreenshot")
 }
 
-/// `~/` at the start becomes the home directory; anything else is taken as is.
+/// A leading `~` or `$HOME` becomes the home directory. A relative path is taken from there too,
+/// never from whatever folder the compositor started us in.
 fn expand(path: &str, home: &Path) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(path),
+    for prefix in ["~", "$HOME"] {
+        match path.strip_prefix(prefix) {
+            Some("") => return home.to_path_buf(),
+            Some(rest) if rest.starts_with('/') => return home.join(rest.trim_start_matches('/')),
+            _ => {}
+        }
     }
+    home.join(path)
 }
 
 /// Reads `KEY="value"` from user-dirs.dirs text, with `$HOME` replaced.
@@ -138,7 +192,86 @@ fn from_json(json: &Value, home: &Path, pictures: &Path, videos: &Path) -> Confi
         recording_dir: text("recording_dir")
             .map(|p| expand(p, home))
             .unwrap_or_else(|| videos.join("Recordings")),
+        screenshot_name: text("screenshot_name").unwrap_or(SCREENSHOT_NAME).to_string(),
+        recording_name: text("recording_name").unwrap_or(RECORDING_NAME).to_string(),
+        video: video_from_json(&json["video"]),
     }
+}
+
+fn video_from_json(json: &Value) -> VideoDefaults {
+    let container = match json["format"].as_str() {
+        Some("mp4") => Some(Container::Mp4),
+        Some("mkv") => Some(Container::Mkv),
+        Some("webm") => Some(Container::Webm),
+        _ => None,
+    };
+    let fps = match json["fps"].as_u64() {
+        Some(f @ (30 | 60 | 120)) => Some(f as u32),
+        _ => None,
+    };
+    let video = VideoDefaults {
+        container,
+        fps,
+        mic: json["mic"].as_bool(),
+        audio: json["audio"].as_bool(),
+        mic_device: device_id(&json["mic_device"]),
+        audio_device: device_id(&json["audio_device"]),
+    };
+    for (key, understood) in [
+        ("format", video.container.is_some()),
+        ("fps", video.fps.is_some()),
+        ("mic", video.mic.is_some()),
+        ("audio", video.audio.is_some()),
+        ("mic_device", video.mic_device.is_some()),
+        ("audio_device", video.audio_device.is_some()),
+    ] {
+        if !json[key].is_null() && !understood {
+            eprintln!("skreenshot: config.json: ignoring video.{key} = {}", json[key]);
+        }
+    }
+    video
+}
+
+/// A device written by hand in config.json: its id, as gpu-screen-recorder lists it.
+fn device_id(json: &Value) -> Option<Device> {
+    let id = json.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    Some(Device { id: id.to_string(), label: id.to_string() })
+}
+
+/// `path` with the home folder written as `~`.
+fn shorten(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Creates `dir`, `dir/themes` and a config.json listing every key. Never overwrites a file.
+fn write_default(dir: &Path, config: &Config, home: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir.join("themes"))?;
+    let json = json!({
+        "theme": config.theme,
+        "screenshot_dir": shorten(&config.screenshot_dir, home),
+        "recording_dir": shorten(&config.recording_dir, home),
+        "screenshot_name": config.screenshot_name,
+        "recording_name": config.recording_name,
+        "video": {
+            "format": null, "fps": null, "mic": null, "audio": null,
+            "mic_device": null, "audio_device": null,
+        },
+    });
+    match std::fs::File::create_new(dir.join("config.json")) {
+        Ok(mut file) => writeln!(file, "{json:#}"),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// What to tell the user when config.json exists but is not valid JSON.
+pub fn broken() -> Option<String> {
+    let text = std::fs::read_to_string(app_config_dir().join("config.json")).ok()?;
+    let error = serde_json::from_str::<Value>(&text).err()?;
+    Some(format!("config.json has a mistake, so the default settings are used: {error}"))
 }
 
 impl Config {
@@ -149,6 +282,16 @@ impl Config {
         let videos = user_dir("XDG_VIDEOS_DIR", "XDG_VIDEOS_DIR", &home, "Videos");
         let json = read_json_file(&app_config_dir().join("config.json"));
         from_json(&json, &home, &pictures, &videos)
+    }
+
+    /// Writes the config folder on first run, so there is something to edit.
+    pub fn create_files(&self) {
+        let dir = app_config_dir();
+        if !dir.join("config.json").exists()
+            && let Err(e) = write_default(&dir, self, &home())
+        {
+            eprintln!("skreenshot: cannot create {}: {e}", dir.display());
+        }
     }
 }
 
@@ -274,6 +417,67 @@ mod tests {
         assert_eq!(c.screenshot_dir, PathBuf::from("/home/u/Shots"));
         assert_eq!(c.recording_dir, PathBuf::from("/home/u/Vids/Recordings"));
         assert_eq!(from_json(&json!({"theme": "  "}), home, pics, vids).theme, "auto");
+    }
+
+    #[test]
+    fn names_and_video_defaults() {
+        let home = Path::new("/home/u");
+        let c = from_json(&json!({}), home, home, home);
+        assert_eq!(c.screenshot_name, SCREENSHOT_NAME);
+        assert_eq!(c.video, VideoDefaults::default());
+
+        let json = json!({"recording_name": "clip_%s", "video": {"format": "mkv", "fps": 45, "audio": true}});
+        let c = from_json(&json, home, home, home);
+        assert_eq!(c.recording_name, "clip_%s");
+        let mut options = RecordOptions { mic: true, fps: 30, ..RecordOptions::default() };
+        c.video.apply(&mut options);
+        let expected = RecordOptions {
+            mic: true,
+            audio: true,
+            fps: 30,
+            container: Container::Mkv,
+            ..Default::default()
+        };
+        assert_eq!(options, expected);
+    }
+
+    #[test]
+    fn default_config_is_written_once_and_reads_back() {
+        let dir = temp_dir("config");
+        let home = Path::new("/home/u");
+        let config = from_json(&json!({}), home, Path::new("/home/u/Pics"), Path::new("/mnt/v"));
+        write_default(&dir, &config, home).unwrap();
+        assert!(dir.join("themes").is_dir());
+        let json = read_json_file(&dir.join("config.json"));
+        assert_eq!(json["screenshot_dir"], "~/Pics/Screenshots");
+        assert_eq!(from_json(&json, home, home, home), config);
+
+        std::fs::write(dir.join("config.json"), "mine").unwrap();
+        write_default(&dir, &config, home).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_menu_changes_are_remembered() {
+        let mut saved = RecordOptions::default();
+        let start = RecordOptions { mic: true, container: Container::Mkv, ..RecordOptions::default() };
+        let after = RecordOptions { fps: 30, ..start.clone() };
+        saved.remember(&start, &after);
+        assert_eq!(saved, RecordOptions { fps: 30, ..RecordOptions::default() });
+    }
+
+    #[test]
+    fn paths_never_depend_on_the_working_folder() {
+        let home = Path::new("/home/u");
+        for (given, wanted) in [
+            ("~", "/home/u"),
+            ("$HOME/Shots", "/home/u/Shots"),
+            ("Shots", "/home/u/Shots"),
+            ("/mnt/x", "/mnt/x"),
+        ] {
+            assert_eq!(expand(given, home), PathBuf::from(wanted), "{given}");
+        }
     }
 
     #[test]

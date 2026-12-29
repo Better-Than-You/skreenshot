@@ -71,7 +71,9 @@ pub fn missing(options: &RecordOptions, devices: &Devices) -> Option<String> {
             return None;
         }
         let d = chosen.as_ref()?;
-        (!list.iter().any(|x| x.id == d.id)).then(|| d.label.clone())
+        // gpu-screen-recorder's own names for the system default are always there.
+        let default = matches!(d.id.as_str(), "default_input" | "default_output");
+        (!default && !list.iter().any(|x| x.id == d.id)).then(|| d.label.clone())
     };
     check(options.mic, &options.mic_device, &devices.inputs)
         .or_else(|| check(options.audio, &options.audio_device, &devices.outputs))

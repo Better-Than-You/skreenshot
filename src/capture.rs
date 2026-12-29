@@ -1,5 +1,6 @@
 //! Screenshots through grim, then clipboard and notification.
 
+use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,12 +15,11 @@ pub enum Source {
     AllOutputs,
 }
 
-/// `<dir>/<prefix>_YYYY-MM-DD_HH-MM-SS.<ext>` in local time, creating `dir`. Adds `_2`, `_3`…
-/// rather than reusing a name.
-pub fn new_path(dir: &Path, prefix: &str, ext: &str) -> Result<PathBuf, String> {
+/// `<dir>/<name>.<ext>`, creating `dir`. `name` is a strftime pattern filled with the local time.
+/// Adds `_2`, `_3`… rather than reusing a name.
+pub fn new_path(dir: &Path, name: &str, ext: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let base = format!("{prefix}_{}", local_stamp()?);
-    Ok(unique_in(dir, &base, ext))
+    Ok(unique_in(dir, &local_name(name)?, ext))
 }
 
 fn unique_in(dir: &Path, base: &str, ext: &str) -> PathBuf {
@@ -37,17 +37,26 @@ fn unique_in(dir: &Path, base: &str, ext: &str) -> PathBuf {
     }
 }
 
-fn local_stamp() -> Result<String, String> {
+fn local_name(pattern: &str) -> Result<String, String> {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
         return Err("Could not read the local time.".to_string());
     }
-    Ok(format_stamp(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec))
+    format_name(pattern, &tm)
 }
 
-fn format_stamp(year: i32, month: i32, day: i32, hour: i32, min: i32, sec: i32) -> String {
-    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{min:02}-{sec:02}")
+/// strftime, with `/` replaced so a pattern such as `%D` cannot leave the folder.
+fn format_name(pattern: &str, tm: &libc::tm) -> Result<String, String> {
+    let bad = || format!("The file name pattern '{pattern}' in config.json cannot be used.");
+    let format = CString::new(pattern).map_err(|_| bad())?;
+    let mut buf = [0u8; 200];
+    // SAFETY: the buffer length is passed, and both pointers are valid for the call.
+    let len = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), tm) };
+    if len == 0 {
+        return Err(bad());
+    }
+    Ok(String::from_utf8_lossy(&buf[..len]).replace('/', "_"))
 }
 
 /// grim arguments. Fast PNG (`-l 1`), region geometry in whole pixels, cursor if asked, then the path.
@@ -76,8 +85,8 @@ fn grim_args(source: &Source, cursor: bool, path: &Path) -> Vec<String> {
 
 /// Captures, copies to the clipboard, saves unless `copy_only`, and notifies.
 pub fn shoot(config: &Config, source: &Source, cursor: bool, copy_only: bool) -> Result<(), String> {
-    let dir = if copy_only { runtime_dir() } else { config.screenshot_dir.clone() };
-    let path = new_path(&dir, "screenshot", "png")?;
+    let dir = if copy_only { runtime_dir()? } else { config.screenshot_dir.clone() };
+    let path = new_path(&dir, &config.screenshot_name, "png")?;
     if let Err(e) = run_grim(source, cursor, &path) {
         let _ = fs::remove_file(&path);
         return Err(e);
@@ -100,11 +109,16 @@ pub fn shoot(config: &Config, source: &Source, cursor: bool, copy_only: bool) ->
     Ok(())
 }
 
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+/// The private runtime folder for copy-only captures. Never falls back to a shared temp folder.
+fn runtime_dir() -> Result<PathBuf, String> {
+    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+fn runtime_dir_from(value: Option<OsString>) -> Result<PathBuf, String> {
+    match value.filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Err("XDG_RUNTIME_DIR is not set, so skreenshot cannot copy without saving".to_string()),
+    }
 }
 
 fn run_grim(source: &Source, cursor: bool, path: &Path) -> Result<(), String> {
@@ -192,6 +206,16 @@ mod tests {
     }
 
     #[test]
+    fn name_patterns_fill_the_time_and_stay_in_the_folder() {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (tm.tm_year, tm.tm_mon, tm.tm_mday) = (126, 0, 5);
+        assert_eq!(format_name("shot_%Y-%m-%d", &tm).unwrap(), "shot_2026-01-05");
+        assert_eq!(format_name("../%Y/x", &tm).unwrap(), ".._2026_x");
+        assert!(format_name("a\0b", &tm).is_err());
+        assert!(format_name(&"x".repeat(300), &tm).is_err());
+    }
+
+    #[test]
     fn grim_region_rounds_to_whole_pixels() {
         let source = Source::Region(Rect::new(10.4, 19.6, 299.2, 200.4));
         let args = grim_args(&source, false, Path::new("/x/a.png"));
@@ -211,11 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn stamp_is_zero_padded() {
-        assert_eq!(format_stamp(2026, 12, 9, 5, 4, 3), "2026-12-09_05-04-03");
-    }
-
-    #[test]
     fn unique_name_skips_taken_names() {
         let dir = temp_dir("collide");
         fs::create_dir_all(&dir).unwrap();
@@ -229,13 +248,13 @@ mod tests {
     #[test]
     fn new_path_names_and_never_reuses_a_file() {
         let dir = temp_dir("newpath");
-        let first = new_path(&dir, "screenshot", "png").unwrap();
+        let first = new_path(&dir, crate::config::SCREENSHOT_NAME, "png").unwrap();
         assert_eq!(first.parent(), Some(dir.as_path()));
         let name = first.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("screenshot_20") && name.ends_with(".png"), "{name}");
         assert_eq!(name.len(), "screenshot_YYYY-MM-DD_HH-MM-SS.png".len());
         fs::write(&first, b"x").unwrap();
-        let second = new_path(&dir, "screenshot", "png").unwrap();
+        let second = new_path(&dir, crate::config::SCREENSHOT_NAME, "png").unwrap();
         assert_ne!(first, second);
         assert!(!second.exists());
         fs::remove_dir_all(&dir).unwrap();
@@ -251,6 +270,13 @@ mod tests {
         );
         let without = notify_args("Screenshot captured", "Copied to clipboard", None, false);
         assert_eq!(without, ["-a", "skreenshot", "Screenshot captured", "Copied to clipboard"]);
+    }
+
+    #[test]
+    fn runtime_dir_needs_a_private_value() {
+        assert!(runtime_dir_from(None).unwrap_err().contains("XDG_RUNTIME_DIR is not set"));
+        assert!(runtime_dir_from(Some(OsString::new())).is_err());
+        assert_eq!(runtime_dir_from(Some("/run/user/1000".into())).unwrap(), PathBuf::from("/run/user/1000"));
     }
 
     #[test]
